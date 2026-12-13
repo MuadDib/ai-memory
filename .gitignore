@@ -32,3 +32,6 @@ raw/
 exports/
 logs/
 config.yaml
+
+# One-off local helper scripts in the repo root (probes, restarts, waits)
+/run[-_]*

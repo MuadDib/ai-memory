@@ -32,7 +32,7 @@ Runtime data lives at `C:\ai-mem\data\` (`memory.db`, `profile.md`, `raw/YYYY/MM
 - **`../shared-ai-memory-proposal.md`** — the canonical design doc. Versioned via changelog blocks at the top. v4 (2026-04-27 afternoon) covers the recall-quality debug arc and the open follow-ups; v3 covers the build session; v2 covers the pre-build design with research synthesis from six existing-memory-MCP deep-dives.
 - **`README.md`** — install/wiring instructions and the current command surface.
 - **`docs/porting-to-csharp.md`** — the portability discipline that shapes module boundaries. Honour it when adding new code; if you cross it, justify it in the PR or in the proposal doc.
-- **`docs/decisions/`** — ADRs (one decision per file). Latest: **[ADR-0016 — Bounded Recency Boost and BM25 Stopwords](docs/decisions/0016-bounded-recency-and-bm25-stopwords.md)**, **[ADR-0017 — Exclude Scheduled-Task Runs](docs/decisions/0017-exclude-scheduled-task-runs.md)**, **[ADR-0018 — Disable Age-Based Pruning](docs/decisions/0018-disable-age-based-pruning.md)**, **[ADR-0019 — Incremental Extraction for Growing Episodes](docs/decisions/0019-incremental-extraction.md)**, **[ADR-0020 — Vectorised Phase 5 Clustering and Dream Progress Logging](docs/decisions/0020-vectorised-promotion-clustering.md)** and **[ADR-0021 — Cache Declined Phase 5 Promotion Verdicts](docs/decisions/0021-promotion-verdict-cache.md)**.
+- **`docs/decisions/`** — ADRs (one decision per file). Latest: **[ADR-0016 — Bounded Recency Boost and BM25 Stopwords](docs/decisions/0016-bounded-recency-and-bm25-stopwords.md)**, **[ADR-0017 — Exclude Scheduled-Task Runs](docs/decisions/0017-exclude-scheduled-task-runs.md)**, **[ADR-0018 — Disable Age-Based Pruning](docs/decisions/0018-disable-age-based-pruning.md)**, **[ADR-0019 — Incremental Extraction for Growing Episodes](docs/decisions/0019-incremental-extraction.md)**, **[ADR-0020 — Vectorised Phase 5 Clustering and Dream Progress Logging](docs/decisions/0020-vectorised-promotion-clustering.md)**, **[ADR-0021 — Cache Declined Phase 5 Promotion Verdicts](docs/decisions/0021-promotion-verdict-cache.md)**, **[ADR-0022 — Import Exclusions, Profile Allowlist, Usage Ledgers and Quota Alerts](docs/decisions/0022-exclusions-profile-allowlist-usage-ledgers.md)** and **[ADR-0023 — Session Titles, Episode Keyword Search and a Note Quality Sweep](docs/decisions/0023-session-titles-episode-search-and-sweep.md)**.
 - **`docs/reviews/`** — point-in-time health audits of the live corpus. Latest committed: **[2026-06-07 Memory Health Review](docs/reviews/2026-06-07-memory-health-review.md)**. Weekly audits quote personal corpus content, so they live in `docs/reviews/private/`, which is gitignored and local-only (this repo is public). Latest: `docs/reviews/private/2026-10-28-weekly-health.md`.
 - **`docs/plans/`** — actionable remediation/work plans. Active: **[Dream-Cycle Deadlock Remediation](docs/plans/2026-06-07-dream-deadlock-remediation.md)**.
 
@@ -40,7 +40,7 @@ Runtime data lives at `C:\ai-mem\data\` (`memory.db`, `profile.md`, `raw/YYYY/MM
 
 These are listed in proposal v3 + v4:
 
-- **MCP tool surface** — `memory_recall`, `memory_remember`, `memory_dream`, `memory_dream_log`, `memory_recent_episodes`, plus the `memory://profile` resource. Adding tools is fine; renaming breaks downstream client configs.
+- **MCP tool surface** — `memory_recall`, `memory_find_sessions`, `memory_remember`, `memory_dream`, `memory_dream_log`, `memory_recent_episodes`, plus the `memory://profile` resource. Adding tools is fine; renaming breaks downstream client configs.
 - **On-disk layout** at `%LOCALAPPDATA%\ai-memory\`. Schema version lives in the `schema_version` table; write migrations into `SCHEMA_SQL`.
 - **Embeddings model = `text-embedding-3-small` at 1536 dim.** Switching the model invalidates every existing vector. Notes/episodes carry `embedding_model` per row to enable lazy or batch re-embed if we ever change.
 - **Transcript rendering shape** (`<conversation_transcript><turn n=N role=R>...</turn>...</conversation_transcript>`) — the prompts depend on it. Changing it regresses dream quality. Verified by the recall-quality debug arc.
@@ -62,7 +62,7 @@ These are listed in proposal v3 + v4:
 > the [health review](docs/reviews/2026-06-07-memory-health-review.md), and the
 > [remediation plan](docs/plans/2026-06-07-dream-deadlock-remediation.md).
 
-0. **Junk sweep (optional).** Age-based pruning is off ([ADR-0018](docs/decisions/0018-disable-age-based-pruning.md)): it was about to soft-delete 87% of notes by mid-2027, regardless of quality. If stricter extraction doesn't bring the junk rate down enough, add a quality-targeted sweep instead: LLM-judged, opt-in, with a dry-run report first.
+0. **Move the sweep rubric into extraction.** `ai-memory sweep` ([ADR-0023](docs/decisions/0023-session-titles-episode-search-and-sweep.md)) judges existing notes; the same checks (narration, world knowledge, transient state, misattributed or third-party personal facts) should stop Phase 3 producing them, so the junk stops arriving.
 1. **Pre-render redaction** — privacy filter runs before persistence, but the assembled transcript still has raw creds when sent to OpenAI for dream cycles.
 2. **Phase 4 contradiction detection** — `invalidated` count is low; the mid-band LLM verdict prompt needs more signal for genuine contradictions. Needs eval cases.
 3. **`ai-memory redream --all` with confirmation gate** — current `--all-pending` re-dreams unconsolidated episodes; a separate `--all` that resets ALL episodes is missing.
@@ -102,6 +102,10 @@ con.commit()
 
 Then `ai-memory dream`. (Pending: bake this into `ai-memory redream`.)
 
-**Inspect a corpus quickly:** `ai-memory stats` for counts, `ai-memory recent-episodes 20` for episode list, `ai-memory dream-log 10` for recent passes.
+**Find a past session:** `ai-memory sessions "<words you used or its title>"` (ADR-0023). `ai-memory reindex-episodes` rebuilds the title/keyword index.
+
+**Inspect a corpus quickly:** `ai-memory stats` for counts, `ai-memory usage` for recall calls per week and LLM tokens per day (ADR-0022), `ai-memory recent-episodes 20` for episode list, `ai-memory dream-log 10` for recent passes.
+
+**Backups:** `scripts/register_backup_task.ps1` installs the weekly `AiMemoryBackup` task (Sundays 02:45, keeps the newest 8 in `<home>\backups`, logs to `logs\backup.log`). `scripts/backup_db.ps1` takes a one-off backup next to `memory.db`.
 
 **Tune the relevance floor:** every `recall` call logs distance min/median/max for both note-vector and episode-vector searches. Run `ai-memory recall <query>` with the log level at INFO and read the numbers; adjust `recall.vector_distance_floor` in `config.yaml`.

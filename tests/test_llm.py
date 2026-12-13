@@ -55,7 +55,7 @@ def test_daemon_pauses_for_hours_on_quota_error(tmp_path: Path) -> None:
     assert state.circuit_open_until - daemon.time.time() > 5 * 3600
     assert state.consecutive_failures == 0  # not a "stuck" pass
     events = [json.loads(line)["event"] for line in log_path.read_text().splitlines()]
-    assert events == ["dream_start", "quota_exhausted"]
+    assert events == ["dream_start", "quota_exhausted", "quota_toast"]  # ADR-0022 alert
 
 
 def test_permanent_rate_limit_request_too_large() -> None:

@@ -102,6 +102,18 @@ class MemoryStore(Protocol):
         self, embedding: list[float], k: int
     ) -> list[tuple[Episode, float]]: ...
 
+    def set_episode_session_title(self, episode_id: str, title: str) -> bool:
+        """Store the client app's title for a session (ADR-0023). True if it changed."""
+
+    def index_turn_text(self, turn_id: str, text: str) -> None:
+        """Add or replace one user turn's text in the episode keyword index."""
+
+    def reset_episode_text_index(self, episode_id: str, keep_title: bool = True) -> None:
+        """Drop an episode's keyword-index rows; rewrite its title row if keep_title."""
+
+    def search_episodes_bm25(self, query: str, k: int) -> list[tuple[Episode, float]]:
+        """Episodes ranked by their best title / user-turn keyword match."""
+
     def episodes_since(self, ts: int) -> list[Episode]: ...
 
     def mark_episode_consolidated(self, episode_id: str, when: int) -> None: ...
@@ -135,6 +147,24 @@ class MemoryStore(Protocol):
     def last_dream_completed_at(self) -> int | None: ...
 
     # --- Cowork importer state ------------------------------------------
+
+    # --- Exclusions and usage ledgers (ADR-0022) -------------------------
+
+    def get_session_exclusion(self, session_id: str) -> str | None: ...
+
+    def exclude_session(self, session_id: str, reason: str, when: str) -> None: ...
+
+    def unexclude_session(self, session_id: str) -> None: ...
+
+    def list_excluded_session_ids(self) -> dict[str, str]: ...
+
+    def record_llm_usage(
+        self, ts: str, source: str, model: str, input_tokens: int, output_tokens: int
+    ) -> None: ...
+
+    def record_tool_call(
+        self, ts: str, tool: str, ok: bool, ms: int, hits: int | None, client: str | None
+    ) -> None: ...
 
     def get_cowork_import_state(self, session_id: str) -> CoworkImportState | None: ...
 

@@ -31,6 +31,7 @@ Default Windows root:
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import logging
 from dataclasses import dataclass
@@ -52,6 +53,11 @@ class CoworkImportResult:
     sessions_skipped_unchanged: int  # already existed and no new turns to import
     turns_inserted: int
     sessions_skipped_automated: int = 0  # scheduled-task runs — never imported or extended
+    sessions_skipped_excluded: int = 0   # excluded project or opt-out marker (ADR-0022)
+
+
+class _OptedOut(Exception):
+    """A new user turn carried the opt-out marker; the session is now excluded."""
 
 
 def import_cowork_sessions(
@@ -75,12 +81,22 @@ def import_cowork_sessions(
     extended = 0
     skipped_unchanged = 0
     skipped_automated = 0
+    skipped_excluded = 0
     turns_total = 0
+
+    import_config = getattr(getattr(service, "config", None), "importer", None)
+    patterns = [p.lower() for p in getattr(import_config, "exclude_projects", ())]
+    marker = (getattr(import_config, "opt_out_marker", "") or "").lower()
 
     for jsonl_path in _iter_session_files(root):
         seen += 1
         session_id = jsonl_path.stem
         if only_session_id and session_id != only_session_id:
+            continue
+
+        # ADR-0022: excluded projects and opted-out sessions are never read.
+        if _is_excluded(service.store, session_id, jsonl_path.parent.name, patterns):
+            skipped_excluded += 1
             continue
 
         # Unattended scheduled-task runs aren't the user's conversations;
@@ -95,13 +111,19 @@ def import_cowork_sessions(
         existing_state = service.store.get_cowork_import_state(session_id)
         is_first = existing_state is None and service.store.get_episode(session_id) is None
 
-        new_turns = _import_one_session(
-            service=service,
-            session_id=session_id,
-            jsonl_path=jsonl_path,
-            include_tools=include_tools,
-            state=existing_state,
-        )
+        try:
+            new_turns = _import_one_session(
+                service=service,
+                session_id=session_id,
+                jsonl_path=jsonl_path,
+                include_tools=include_tools,
+                state=existing_state,
+                opt_out_marker=marker,
+            )
+        except _OptedOut:
+            skipped_excluded += 1
+            logger.info("Session %s opted out of memory (marker); excluded.", session_id)
+            continue
 
         if new_turns == 0:
             if is_first:
@@ -130,10 +152,36 @@ def import_cowork_sessions(
         sessions_skipped_unchanged=skipped_unchanged,
         turns_inserted=turns_total,
         sessions_skipped_automated=skipped_automated,
+        sessions_skipped_excluded=skipped_excluded,
     )
 
 
 # --- Internals --------------------------------------------------------------
+
+
+def project_matches(project: str, patterns: list[str]) -> bool:
+    """True when a project directory name matches any (lower-cased) fnmatch pattern."""
+    name = project.lower()
+    return any(fnmatch.fnmatchcase(name, p) for p in patterns)
+
+
+def _is_excluded(store, session_id: str, project: str, patterns: list[str]) -> bool:
+    """Apply ADR-0022 exclusions for one session file.
+
+    Project exclusion follows the config: a matching session is recorded (so the
+    dream pass closes out an episode imported before the rule), and one whose
+    project was taken off the list is let back in. A marker exclusion is
+    permanent.
+    """
+    reason = store.get_session_exclusion(session_id)
+    if project_matches(project, patterns):
+        if reason is None:
+            store.exclude_session(session_id, f"project:{project}", now_iso())
+        return True
+    if reason is not None and reason.startswith("project:"):
+        store.unexclude_session(session_id)
+        return False
+    return reason is not None
 
 
 def _first_user_text(jsonl_path: Path, *, include_tools: bool, max_lines: int = 50) -> str | None:
@@ -192,8 +240,13 @@ def _import_one_session(
     jsonl_path: Path,
     include_tools: bool,
     state: CoworkImportState | None,
+    opt_out_marker: str = "",
 ) -> int:
-    """Import (or extend) a single session. Returns count of newly inserted turns."""
+    """Import (or extend) a single session. Returns count of newly inserted turns.
+
+    Raises _OptedOut (after recording the exclusion) when a new user turn
+    contains `opt_out_marker`; none of the batch is imported.
+    """
 
     # Migration edge: an episode row exists but no state row. That means the
     # session was imported by an older version of this importer that didn't
@@ -217,6 +270,9 @@ def _import_one_session(
     new_turns: list[dict] = []
     final_offset = start_offset
     final_turn_id: str | None = state.last_turn_id if state else None
+    # Latest app title seen (ADR-0023). The cursor stops at the last turn, so a
+    # rename appended after it is re-read every run until more turns follow.
+    session_title: str | None = None
 
     skipping_until_resume = (resume_after_id is not None)
 
@@ -235,6 +291,11 @@ def _import_one_session(
             try:
                 obj = json.loads(line_str)
             except json.JSONDecodeError:
+                continue
+
+            title = session_title_from_line(obj)
+            if title:
+                session_title = title
                 continue
 
             turn_payload = _coerce_turn(obj, include_tools=include_tools, jsonl_stem=jsonl_path.stem)
@@ -270,7 +331,15 @@ def _import_one_session(
         return 0
 
     if not new_turns:
+        if session_title:
+            service.store.set_episode_session_title(session_id, session_title)
         return 0
+
+    if opt_out_marker and any(
+        t["role"] == "user" and opt_out_marker in t["text"].lower() for t in new_turns
+    ):
+        service.store.exclude_session(session_id, "marker", now_iso())
+        raise _OptedOut(session_id)
 
     # First-time import: create the Episode row.
     if state is None and service.store.get_episode(session_id) is None:
@@ -283,8 +352,11 @@ def _import_one_session(
             ended_at=new_turns[-1]["ts"],
             raw_file="",
             embedding_model="",
+            session_title=session_title or "",
         )
         service.store.insert_episode(episode, embedding=None)
+    elif session_title:
+        service.store.set_episode_session_title(session_id, session_title)
 
     # Append every new turn to raw + insert turn row + advance the cursor.
     started_at = new_turns[0]["ts"]
@@ -310,6 +382,8 @@ def _import_one_session(
                     ts=turn["ts"],
                 )
             )
+            if turn["role"] == "user":
+                service.store.index_turn_text(turn["id"], turn["text"])
             final_offset = turn["_line_end"]
             final_turn_id = turn["id"]
 
@@ -475,6 +549,32 @@ def _parse_timestamp(value) -> str | None:
         except ValueError:
             return None
     return None
+
+
+def session_title_from_line(obj: dict) -> str | None:
+    """The app's session title carried by a transcript line, if it is a title
+    line. Claude Code writes `custom-title` on auto-naming and on every rename;
+    the last one in the file is the current title."""
+    if obj.get("type") == "custom-title":
+        title = obj.get("customTitle")
+        if isinstance(title, str) and title.strip():
+            return title.strip()
+    return None
+
+
+def latest_session_title(jsonl_path: Path) -> str | None:
+    """Scan a whole transcript for its current (last) app title."""
+    latest = None
+    with jsonl_path.open("rb") as fh:
+        for raw in fh:
+            if b'"custom-title"' not in raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            latest = session_title_from_line(obj) or latest
+    return latest
 
 
 def _derive_title(jsonl_path: Path, turns: list[dict]) -> str:

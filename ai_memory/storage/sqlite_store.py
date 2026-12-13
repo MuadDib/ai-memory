@@ -72,7 +72,8 @@ CREATE TABLE IF NOT EXISTS episodes (
   raw_file          TEXT NOT NULL,
   embedding_model   TEXT NOT NULL,
   consolidated_at   TEXT,
-  extracted_turns   INTEGER NOT NULL DEFAULT 0
+  extracted_turns   INTEGER NOT NULL DEFAULT 0,
+  session_title     TEXT
 );
 
 CREATE INDEX IF NOT EXISTS episodes_started_at ON episodes(started_at);
@@ -141,9 +142,53 @@ CREATE TABLE IF NOT EXISTS promotion_verdicts (
   outcome      TEXT NOT NULL,       -- 'declined'
   judged_at    TEXT NOT NULL        -- ISO 8601 UTC
 );
+
+-- ADR-0022: sessions kept out of import and dreaming. reason is
+-- 'project:<dir>' (config exclude_projects) or 'marker' (opt-out marker typed
+-- in the session). Dream closes out any pending episode listed here.
+CREATE TABLE IF NOT EXISTS excluded_sessions (
+  session_id   TEXT PRIMARY KEY,
+  reason       TEXT NOT NULL,
+  excluded_at  TEXT NOT NULL
+);
+
+-- ADR-0022: one row per LLM call, written as it happens, so a pass that is
+-- killed mid-way still has its spend on record (dream_log is written only
+-- when a pass completes).
+CREATE TABLE IF NOT EXISTS llm_usage (
+  ts             TEXT NOT NULL,
+  source         TEXT NOT NULL,     -- e.g. 'dream:idle'
+  model          TEXT NOT NULL,
+  input_tokens   INTEGER NOT NULL,
+  output_tokens  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_ts ON llm_usage(ts);
+
+-- ADR-0022: one row per MCP tool call, so usage (is anyone recalling?) is
+-- measurable without grepping per-process logs.
+CREATE TABLE IF NOT EXISTS tool_calls (
+  ts       TEXT NOT NULL,
+  tool     TEXT NOT NULL,
+  ok       INTEGER NOT NULL,
+  ms       INTEGER NOT NULL,
+  hits     INTEGER,                 -- memory_recall only
+  client   TEXT                     -- MCP clientInfo.name when known
+);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_ts ON tool_calls(ts);
+
+-- ADR-0023: keyword index over each episode's titles and the user's own turns
+-- (never the assistant's). Derived and rebuildable (`ai-memory reindex-episodes`).
+-- rowid = turns.rowid for a 'user' row, -episodes.rowid for the 'title' row, so
+-- re-indexing one row is a delete + insert by rowid.
+CREATE VIRTUAL TABLE IF NOT EXISTS episode_text_fts USING fts5(
+  text,
+  episode_id UNINDEXED,
+  kind UNINDEXED,
+  tokenize='porter unicode61'
+);
 """
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8
 
 # Migration SQL run once when upgrading from schema version 1 (Unix int
 # timestamps) to version 2 (ISO 8601 UTC strings).  The WHERE guards make
@@ -368,6 +413,12 @@ class SqliteStore:
             if "extracted_turns" not in episode_cols:
                 conn.executescript(_MIGRATION_V4_TO_V5_ADD)
             conn.executescript(_MIGRATION_V4_TO_V5_BACKFILL)
+        if current_version < 8:
+            episode_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(episodes)").fetchall()
+            }
+            if "session_title" not in episode_cols:
+                conn.execute("ALTER TABLE episodes ADD COLUMN session_title TEXT")
 
         # Record schema version (idempotent insert)
         conn.execute(
@@ -626,10 +677,12 @@ class SqliteStore:
                 """
                 INSERT INTO episodes(
                     id, title, summary, source, started_at, ended_at,
-                    raw_file, embedding_model, consolidated_at, extracted_turns
+                    raw_file, embedding_model, consolidated_at, extracted_turns,
+                    session_title
                 ) VALUES (
                     :id, :title, :summary, :source, :started_at, :ended_at,
-                    :raw_file, :embedding_model, :consolidated_at, :extracted_turns
+                    :raw_file, :embedding_model, :consolidated_at, :extracted_turns,
+                    :session_title
                 )
                 """,
                 episode.__dict__,
@@ -639,13 +692,15 @@ class SqliteStore:
                     "INSERT INTO episodes_vec(episode_id, embedding) VALUES (?, ?)",
                     (episode.id, _pack_vec(embedding)),
                 )
+            self._refresh_title_index(episode.id)
             self.conn.commit()
 
     def update_episode(self, episode: Episode, embedding: list[float] | None = None) -> None:
         """Replace an episode row in place; optionally re-embed its summary.
 
         Used by the dream cycle when Phase 3 attaches a real summary/title to a
-        bootstrapped episode that was opened with empty fields.
+        bootstrapped episode that was opened with empty fields. `session_title`
+        is left alone: only the importers set it (set_episode_session_title).
         """
         with self._lock:
             self.conn.execute(
@@ -673,7 +728,101 @@ class SqliteStore:
                     "INSERT INTO episodes_vec(episode_id, embedding) VALUES (?, ?)",
                     (episode.id, _pack_vec(embedding)),
                 )
+            self._refresh_title_index(episode.id)
             self.conn.commit()
+
+    def set_episode_session_title(self, episode_id: str, title: str) -> bool:
+        """Store the client app's title for a session. Returns True if it changed."""
+        title = title.strip()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT session_title FROM episodes WHERE id = ?", (episode_id,)
+            ).fetchone()
+            if row is None or (row["session_title"] or "") == title:
+                return False
+            self.conn.execute(
+                "UPDATE episodes SET session_title = ? WHERE id = ?", (title, episode_id)
+            )
+            self._refresh_title_index(episode_id)
+            self.conn.commit()
+        return True
+
+    def _refresh_title_index(self, episode_id: str) -> None:
+        """Rewrite an episode's 'title' row in episode_text_fts. Caller holds the
+        lock and commits."""
+        row = self.conn.execute(
+            "SELECT rowid, title, session_title FROM episodes WHERE id = ?", (episode_id,)
+        ).fetchone()
+        if row is None:
+            return
+        fts_rowid = -int(row["rowid"])
+        self.conn.execute("DELETE FROM episode_text_fts WHERE rowid = ?", (fts_rowid,))
+        text = "\n".join(t for t in (row["session_title"], row["title"]) if t)
+        if text:
+            self.conn.execute(
+                "INSERT INTO episode_text_fts(rowid, text, episode_id, kind)"
+                " VALUES (?, ?, ?, 'title')",
+                (fts_rowid, text, episode_id),
+            )
+
+    def index_turn_text(self, turn_id: str, text: str) -> None:
+        """Add (or replace) one user turn's text in the episode keyword index."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT rowid, episode_id FROM turns WHERE id = ?", (turn_id,)
+            ).fetchone()
+            if row is None:
+                return
+            self.conn.execute("DELETE FROM episode_text_fts WHERE rowid = ?", (row["rowid"],))
+            if text.strip():
+                self.conn.execute(
+                    "INSERT INTO episode_text_fts(rowid, text, episode_id, kind)"
+                    " VALUES (?, ?, ?, 'user')",
+                    (row["rowid"], text, row["episode_id"]),
+                )
+            self.conn.commit()
+
+    def reset_episode_text_index(self, episode_id: str, keep_title: bool = True) -> None:
+        """Drop an episode's keyword-index rows, then rewrite its title row
+        unless `keep_title` is False. Used before re-indexing its user turns."""
+        with self._lock:
+            self.conn.execute(
+                "DELETE FROM episode_text_fts WHERE episode_id = ?", (episode_id,)
+            )
+            if keep_title:
+                self._refresh_title_index(episode_id)
+            self.conn.commit()
+
+    def search_episodes_bm25(self, query: str, k: int) -> list[tuple[Episode, float]]:
+        """Episodes ranked by their best-matching title or user-turn row (ADR-0023).
+
+        Excluded sessions never match, even if indexed before they were excluded.
+        """
+        fts_query = _fts5_escape(query)
+        if not fts_query or k <= 0:
+            return []
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT episodes.*, best.rank AS rank
+                FROM (
+                    SELECT episode_id, MIN(rank) AS rank FROM (
+                        SELECT episode_id, bm25(episode_text_fts) AS rank
+                        FROM episode_text_fts
+                        WHERE episode_text_fts MATCH ?
+                        ORDER BY rank
+                        LIMIT ?
+                    )
+                    GROUP BY episode_id
+                ) AS best
+                JOIN episodes ON episodes.id = best.episode_id
+                WHERE episodes.id NOT IN (SELECT session_id FROM excluded_sessions)
+                ORDER BY best.rank
+                LIMIT ?
+                """,
+                (fts_query, k * 25, k),
+            ).fetchall()
+        return [(_row_to_episode(r), float(r["rank"])) for r in rows]
 
     def get_episode(self, episode_id: str) -> Episode | None:
         with self._lock:
@@ -834,6 +983,63 @@ class SqliteStore:
             ).fetchone()
         return str(row["last"]) if row and row["last"] is not None else None
 
+    # --- Exclusions and usage ledgers (ADR-0022) -------------------------
+
+    def get_session_exclusion(self, session_id: str) -> str | None:
+        """The reason a session is excluded, or None."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT reason FROM excluded_sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        return str(row["reason"]) if row else None
+
+    def exclude_session(self, session_id: str, reason: str, when: str) -> None:
+        """Record an exclusion. A 'marker' exclusion overrides a project one."""
+        with self._lock:
+            self.conn.execute(
+                """
+                INSERT INTO excluded_sessions(session_id, reason, excluded_at)
+                VALUES(?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                  reason = excluded.reason, excluded_at = excluded.excluded_at
+                WHERE excluded.reason = 'marker' AND excluded_sessions.reason <> 'marker'
+                """,
+                (session_id, reason, when),
+            )
+            self.conn.commit()
+
+    def unexclude_session(self, session_id: str) -> None:
+        with self._lock:
+            self.conn.execute("DELETE FROM excluded_sessions WHERE session_id = ?", (session_id,))
+            self.conn.commit()
+
+    def list_excluded_session_ids(self) -> dict[str, str]:
+        """{session_id: reason} for every excluded session."""
+        with self._lock:
+            rows = self.conn.execute("SELECT session_id, reason FROM excluded_sessions").fetchall()
+        return {str(r["session_id"]): str(r["reason"]) for r in rows}
+
+    def record_llm_usage(
+        self, ts: str, source: str, model: str, input_tokens: int, output_tokens: int
+    ) -> None:
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO llm_usage(ts, source, model, input_tokens, output_tokens)"
+                " VALUES(?, ?, ?, ?, ?)",
+                (ts, source, model, int(input_tokens), int(output_tokens)),
+            )
+            self.conn.commit()
+
+    def record_tool_call(
+        self, ts: str, tool: str, ok: bool, ms: int, hits: int | None, client: str | None
+    ) -> None:
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO tool_calls(ts, tool, ok, ms, hits, client) VALUES(?, ?, ?, ?, ?, ?)",
+                (ts, tool, 1 if ok else 0, int(ms), hits, client),
+            )
+            self.conn.commit()
+
     # --- Cowork importer state ------------------------------------------
 
     def get_cowork_import_state(self, session_id: str) -> CoworkImportState | None:
@@ -957,6 +1163,7 @@ def _row_to_episode(row: sqlite3.Row) -> Episode:
         embedding_model=row["embedding_model"],
         consolidated_at=str(row["consolidated_at"]) if row["consolidated_at"] is not None else None,
         extracted_turns=int(row["extracted_turns"] or 0),
+        session_title=row["session_title"] or "",
     )
 
 

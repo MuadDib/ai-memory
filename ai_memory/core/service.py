@@ -164,6 +164,17 @@ class MemoryService:
             llm=self.llm,
         )
 
+    def find_sessions(self, query: str, k: int = 8) -> list[RecallHit]:
+        """Past sessions matching a topic or the user's own words (ADR-0023)."""
+        return _recall.find_sessions(
+            store=self.store,
+            embedder=self.embedder,
+            query=query,
+            k=k,
+            vector_distance_floor=self.config.recall.vector_distance_floor,
+            rrf_k=self.config.recall.rrf_k,
+        )
+
     def dream(
         self, *, trigger: str = "manual", since: str | None = None,
         max_episodes: int | None = None,
@@ -205,17 +216,28 @@ class MemoryService:
                 episodes_failed=0,
             )
         try:
+            # ADR-0022: every LLM call lands in llm_usage as it happens, so a
+            # pass killed mid-way (dream_log is written only at the end) still
+            # has its spend on record.
+            source = f"dream:{trigger}"
             report = _dreaming.dream(
                 store=self.store,
                 raw=self.raw,
                 embedder=self.embedder,
-                llm=self.llm,
-                quality_llm=self.quality_llm,
-                confirm_llm=self.confirm_llm,
+                llm=UsageRecordingLlm(self.llm, self.store, source),
+                quality_llm=(
+                    UsageRecordingLlm(self.quality_llm, self.store, source)
+                    if self.quality_llm is not None else None
+                ),
+                confirm_llm=(
+                    UsageRecordingLlm(self.confirm_llm, self.store, source)
+                    if self.confirm_llm is not None else None
+                ),
                 config=self.config.dream,
                 request=_dreaming.DreamRequest(
                     trigger=trigger, since=since, max_episodes=max_episodes
                 ),
+                profile_keys=self.config.profile.keys,
             )
         finally:
             lock.release()
@@ -232,8 +254,16 @@ class MemoryService:
         )
         self._regenerate_profile_md()
 
+    def refresh_profile_md(self) -> None:
+        """Re-mirror profile.md now (e.g. after changing profile.keys)."""
+        self._regenerate_profile_md()
+
     def list_profile(self) -> list[Profile]:
         return self.store.list_profile()
+
+    def broadcast_profile(self) -> list[Profile]:
+        """The profile rows clients may see: only allowlisted keys (ADR-0022)."""
+        return split_profile(self.store.list_profile(), self.config.profile.keys)[0]
 
     def list_recent_dream_logs(self, limit: int = 10):
         return self.store.list_recent_dream_logs(limit)
@@ -259,18 +289,75 @@ class MemoryService:
     # --- Helpers ---------------------------------------------------------
 
     def _regenerate_profile_md(self) -> None:
-        """Rewrite profile.md as a human-readable mirror of the profile table."""
+        """Rewrite profile.md as a human-readable mirror of the profile table.
+
+        Rows outside the allowlist are listed separately as held back, so the
+        local mirror stays complete while showing what clients don't get.
+        """
+        shown, held = split_profile(self.store.list_profile(), self.config.profile.keys)
         self.config.profile_md_path.write_text(
-            render_profile_markdown(self.store.list_profile()), encoding="utf-8"
+            render_profile_markdown(shown, held_back=held), encoding="utf-8"
         )
 
 
-def render_profile_markdown(rows: list[Profile]) -> str:
+class UsageRecordingLlm:
+    """Wraps an Llm and records each call's tokens to the store (ADR-0022).
+
+    Recording is best-effort: a failed ledger write is logged, never raised,
+    so accounting can't break a dream pass.
+    """
+
+    def __init__(self, inner: Llm, store: MemoryStore, source: str) -> None:
+        self._inner = inner
+        self._store = store
+        self._source = source
+
+    @property
+    def model_id(self) -> str:
+        return self._inner.model_id
+
+    def complete(self, *args, **kwargs):
+        result = self._inner.complete(*args, **kwargs)
+        try:
+            self._store.record_llm_usage(
+                now_iso(), self._source, result.model_id or self._inner.model_id,
+                result.input_tokens, result.output_tokens,
+            )
+        except Exception as exc:  # noqa: BLE001 — accounting must not break the pass
+            logger.warning("llm_usage write failed: %s", exc)
+        return result
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+def split_profile(
+    rows: list[Profile], allowed_keys: tuple[str, ...]
+) -> tuple[list[Profile], list[Profile]]:
+    """(broadcast, held_back). An empty allowlist broadcasts everything."""
+    if not allowed_keys:
+        return list(rows), []
+    allowed = set(allowed_keys)
+    return [r for r in rows if r.key in allowed], [r for r in rows if r.key not in allowed]
+
+
+def render_profile_markdown(rows: list[Profile], held_back: list[Profile] | None = None) -> str:
     """The profile as a markdown bullet list — shared by profile.md, the
-    `memory://profile` resource and the MCP server instructions."""
+    `memory://profile` resource and the MCP server instructions.
+
+    `held_back` is only passed for the local profile.md mirror."""
     if not rows:
-        return "# Profile\n\n_(empty)_\n"
-    lines = ["# Profile (auto-generated)\n"]
-    for row in sorted(rows, key=lambda p: p.key):
-        lines.append(f"- **{row.key}**: {row.value}")
-    return "\n".join(lines) + "\n"
+        text = "# Profile\n\n_(empty)_\n"
+    else:
+        lines = ["# Profile (auto-generated)\n"]
+        for row in sorted(rows, key=lambda p: p.key):
+            lines.append(f"- **{row.key}**: {row.value}")
+        text = "\n".join(lines) + "\n"
+    if held_back:
+        lines = [
+            "\n## Held back (not sent to clients; key not in profile.keys)\n",
+        ]
+        for row in sorted(held_back, key=lambda p: p.key):
+            lines.append(f"- **{row.key}**: {row.value}")
+        text += "\n".join(lines) + "\n"
+    return text

@@ -180,6 +180,52 @@ def _recency_boost(*, age_seconds: float, half_life_days: float, floor: float) -
     return floor + (1.0 - floor) * decay
 
 
+def find_sessions(
+    *,
+    store: "MemoryStore",
+    embedder: Embedder,
+    query: str,
+    k: int = 8,
+    vector_distance_floor: float = 1.1,
+    rrf_k: int = 60,
+) -> list[RecallHit]:
+    """Find past sessions (episodes) by topic or by the words used in them (ADR-0023).
+
+    Fused recall answers fact questions and notes fill its top k; asked for a
+    session by its own title it found 0 of 30 (4 with the episode keyword
+    ranker). This ranks episodes only: keyword match on titles + the user's
+    turns, fused with the summary embedding. No recency decay — an old session
+    is as findable as a new one.
+    """
+    pool = max(k * 3, 20)
+    keyword = store.search_episodes_bm25(query, pool)
+    [embedding] = embedder.embed([query])
+    vector = [
+        (ep, d) for ep, d in store.search_episodes_vector(embedding, k=pool)
+        if d <= vector_distance_floor
+    ]
+    fused = reciprocal_rank_fusion(
+        [[ep.id for ep, _ in keyword], [ep.id for ep, _ in vector]], k_rrf=rrf_k
+    )
+    episodes = {ep.id: ep for ep, _ in vector}
+    episodes.update({ep.id: ep for ep, _ in keyword})
+    ranked = sorted(fused.items(), key=lambda pair: pair[1], reverse=True)[:k]
+    return [
+        RecallHit(
+            item_type="episode",
+            id=eid,
+            text=episodes[eid].summary,
+            score=score,
+            provenance={
+                "title": episodes[eid].session_title or episodes[eid].title,
+                "started_at": episodes[eid].started_at,
+                "source": episodes[eid].source,
+            },
+        )
+        for eid, score in ranked
+    ]
+
+
 def recall(
     *,
     store: "MemoryStore",
@@ -282,6 +328,14 @@ def recall(
         if dist <= config.vector_distance_floor
     ]
 
+    # 3b. Episode keywords (ADR-0023): BM25 over session titles and the user's
+    #     own turns. Finds a session by the words the user used in it, which a
+    #     summary embedding can miss. Not distance-filtered, like note BM25.
+    episode_bm25_hits = (
+        store.search_episodes_bm25(request.query, config.episode_bm25_candidates)
+        if config.episode_bm25_candidates > 0 else []
+    )
+
     # 4. RRF fuse — notes (vector + BM25) and episodes (vector) all feed the SAME
     #    fusion as parallel rankers, landing on the SAME score scale.
     #
@@ -296,12 +350,16 @@ def recall(
     vector_ids = [n.id for n, _ in vector_hits]
     bm25_ids = [n.id for n, _ in bm25_hits]
     episode_ids = [ep.id for ep, _ in episodes_filtered]
-    fused = reciprocal_rank_fusion([vector_ids, bm25_ids, episode_ids], k_rrf=config.rrf_k)
+    episode_bm25_ids = [ep.id for ep, _ in episode_bm25_hits]
+    fused = reciprocal_rank_fusion(
+        [vector_ids, bm25_ids, episode_ids, episode_bm25_ids], k_rrf=config.rrf_k
+    )
 
     # 5. Resolve ids back to source objects (note and episode id spaces don't collide — both ULIDs).
     notes_by_id = {n.id: n for n, _ in vector_hits}
     notes_by_id.update({n.id: n for n, _ in bm25_hits})
     episodes_by_id = {ep.id: ep for ep, _ in episodes_filtered}
+    episodes_by_id.update({ep.id: ep for ep, _ in episode_bm25_hits})
 
     # 6. Apply recency boost (notes anchor on ingested_at, episodes on started_at),
     #    with a per-tier floor so age can't outweigh relevance for durable facts.
@@ -363,7 +421,11 @@ def recall(
                     id=item_id,
                     text=ep.summary,
                     score=score,
-                    provenance={"source": ep.source, "started_at": ep.started_at},
+                    provenance={
+                        "source": ep.source,
+                        "started_at": ep.started_at,
+                        "title": ep.session_title or ep.title,
+                    },
                 )
             )
 

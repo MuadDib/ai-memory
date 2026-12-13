@@ -89,6 +89,10 @@ class Episode:
     # Phase 3 has already extracted. When an imported session grows, only the
     # turns after this point are extracted again. 0 = never extracted.
     extracted_turns: int = 0
+    # The title the client app shows for the session (ADR-0023): auto-named by
+    # the app or renamed by the user. Set by the importers only; the dream pass
+    # never writes it (`title` above is the dream's own LLM title).
+    session_title: str = ""
 
 
 @dataclass

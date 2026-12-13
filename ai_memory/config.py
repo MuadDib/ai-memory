@@ -121,6 +121,9 @@ class RecallConfig:
     deep_k: int = 20
     vector_candidates: int = 50
     bm25_candidates: int = 50
+    # Episode keyword ranker (ADR-0023): BM25 over session titles + the user's
+    # own turns, fused as a fourth RRF ranker. 0 disables it.
+    episode_bm25_candidates: int = 20
 
     # Recency multiplier at merge time (ADR-0016):
     #   boost = floor + (1 - floor) * 0.5 ** (age_days / recency_half_life_days)
@@ -179,6 +182,38 @@ class RecallConfig:
 
 
 @dataclass(frozen=True)
+class ImportConfig:
+    """What the session importers leave out (ADR-0022). yaml key: `import`."""
+
+    # Claude Code project directory names (the folder under ~/.claude/projects,
+    # e.g. "D--private") whose sessions are never imported. fnmatch patterns,
+    # case-insensitive. Already-imported episodes from these projects are closed
+    # out by the next dream pass without extraction; their existing notes stay.
+    exclude_projects: tuple[str, ...] = ()
+    # A user turn containing this text (case-insensitive) excludes its whole
+    # session from import and dreaming, from then on. Empty string disables.
+    opt_out_marker: str = "#nomem"
+
+
+@dataclass(frozen=True)
+class ProfileConfig:
+    """Which profile keys exist and reach clients (ADR-0022). yaml key: `profile`."""
+
+    # Allowlist. Phase 5 may only promote into these keys, and only these rows
+    # go into the MCP server instructions and the memory://profile resource,
+    # which every connected client (work tools included) receives. Rows with
+    # other keys stay in the table and in profile.md, marked as held back.
+    # Empty tuple = no restriction (the pre-ADR-0022 behaviour).
+    keys: tuple[str, ...] = (
+        "name", "location", "company", "dev_os", "preferred_shell", "languages_spoken",
+    )
+    # Names of things the user builds (repos, products). The note sweep tells its
+    # judge that facts about these are the user's own, not general knowledge: a
+    # title alone doesn't say whose project it is (ADR-0023).
+    own_projects: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Config:
     """Top-level service configuration."""
 
@@ -188,6 +223,8 @@ class Config:
     llm: LlmConfig = field(default_factory=LlmConfig)
     dream: DreamConfig = field(default_factory=DreamConfig)
     recall: RecallConfig = field(default_factory=RecallConfig)
+    importer: ImportConfig = field(default_factory=ImportConfig)
+    profile: ProfileConfig = field(default_factory=ProfileConfig)
     log_level: str = "INFO"
 
     @property
@@ -267,6 +304,8 @@ def load_config(home_override: Path | str | None = None) -> Config:
     llm = LlmConfig(**(yaml_data.get("llm") or {}))
     dream = DreamConfig(**(yaml_data.get("dream") or {}))
     recall = RecallConfig(**(yaml_data.get("recall") or {}))
+    importer = ImportConfig(**_tuples(yaml_data.get("import") or {}))
+    profile = ProfileConfig(**_tuples(yaml_data.get("profile") or {}))
 
     return Config(
         environment=environment,
@@ -275,8 +314,15 @@ def load_config(home_override: Path | str | None = None) -> Config:
         llm=llm,
         dream=dream,
         recall=recall,
+        importer=importer,
+        profile=profile,
         log_level=log_level,
     )
+
+
+def _tuples(section: dict) -> dict:
+    """yaml gives lists; the frozen config wants tuples (hashable, immutable)."""
+    return {k: tuple(v) if isinstance(v, list) else v for k, v in section.items()}
 
 
 def ensure_home_layout(config: Config) -> None:

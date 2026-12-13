@@ -37,6 +37,7 @@ from pathlib import Path
 from ai_memory.config import Config
 from ai_memory.core.service import MemoryService
 from ai_memory.llm.interface import LlmQuotaError
+from ai_memory import notify
 from ai_memory.process_lock import process_alive
 from ai_memory.timestamps import now_iso, unix_to_iso
 
@@ -53,6 +54,8 @@ _CIRCUIT_BREAKER_THRESHOLD = 3
 _CIRCUIT_BREAKER_COOLDOWN_SECONDS = 3600  # 1 hour
 # Out of credit doesn't clear on its own — someone has to top the account up.
 _QUOTA_COOLDOWN_SECONDS = 6 * 3600
+# Re-alert at most this often while the account stays empty (ADR-0022).
+_QUOTA_TOAST_INTERVAL_SECONDS = 12 * 3600
 
 
 @dataclass
@@ -64,6 +67,7 @@ class DaemonRunState:
     last_idle_run_at: int = 0
     consecutive_failures: int = 0  # passes that failed/made no progress in a row
     circuit_open_until: int = 0    # unix time; while now < this, skip all passes
+    last_quota_toast_at: int = 0   # unix time of the last out-of-credit alert
 
 
 class _StopRequested(Exception):
@@ -211,6 +215,14 @@ def _run_pass(
                 "until": unix_to_iso(state.circuit_open_until),
             },
         )
+        if _quota_toast_due(state, int(time.time())):
+            state.last_quota_toast_at = int(time.time())
+            shown = notify.toast(
+                "ai-memory: LLM account out of credit",
+                "Dreaming is paused and memory_recall will fail until the account "
+                "is topped up. New sessions are still captured.",
+            )
+            _emit(log_path, {"event": "quota_toast", "shown": shown})
         return
     except Exception as exc:
         # dream() isolates per-episode failures internally, so reaching here
@@ -253,6 +265,11 @@ def _run_pass(
     else:
         state.consecutive_failures = 0
     _maybe_open_circuit(state, log_path)
+
+
+def _quota_toast_due(state: DaemonRunState, now_unix: int) -> bool:
+    """Alert on the first quota error, then at most every 12 hours."""
+    return now_unix - state.last_quota_toast_at >= _QUOTA_TOAST_INTERVAL_SECONDS
 
 
 def _maybe_open_circuit(state: DaemonRunState, log_path: Path) -> None:

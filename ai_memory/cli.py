@@ -148,6 +148,26 @@ def recall(config, query, depth, k):
 
 
 @main.command()
+@click.argument("query")
+@click.option("--k", default=8, type=int)
+@click.pass_obj
+def sessions(config, query, k):
+    """Find past sessions by topic or by words used in them (ADR-0023)."""
+    service = MemoryService.build(config)
+    service.start()
+    try:
+        hits = service.find_sessions(query=query, k=k)
+        if not hits:
+            click.echo("(no sessions)")
+            return
+        for hit in hits:
+            day = iso_to_dt(hit.provenance["started_at"]).strftime("%Y-%m-%d")
+            click.echo(f"{day}  {hit.id}  {hit.provenance['title']}")
+    finally:
+        service.stop()
+
+
+@main.command()
 @click.option("--episode", "episode_ids", multiple=True,
               help="Episode ID (or unambiguous prefix) to reset and re-dream. Repeatable.")
 @click.option("--latest", is_flag=True,
@@ -266,10 +286,10 @@ def recent_episodes(config, limit):
         for ep in episodes:
             ts = iso_to_dt(ep.started_at).strftime("%Y-%m-%d %H:%M")
             consol = "C" if ep.consolidated_at else "."
-            summary = (ep.summary or "").strip().replace("\n", " ")
-            if len(summary) > 100:
-                summary = summary[:97] + "..."
-            click.echo(f"[{consol}] {ts}  {ep.source:20s}  {ep.id}  {summary}")
+            label = (ep.session_title or ep.title or ep.summary or "").strip().replace("\n", " ")
+            if len(label) > 100:
+                label = label[:97] + "..."
+            click.echo(f"[{consol}] {ts}  {ep.source:20s}  {ep.id}  {label}")
     finally:
         service.stop()
 
@@ -336,6 +356,85 @@ def stats(config):
         conn.close()
 
 
+@main.command()
+@click.option("--weeks", default=8, show_default=True, help="Weeks of MCP tool calls to show.")
+@click.option("--days", default=14, show_default=True, help="Days of LLM token use to show.")
+@click.pass_obj
+def usage(config, weeks: int, days: int):
+    """Is the memory used, and what does it cost? (ADR-0022)
+
+    MCP tool calls per week (who recalls, how often) and LLM tokens per day,
+    from the tool_calls / llm_usage ledgers. Both start when ADR-0022 went
+    live; older recall history is only in logs/service-stderr-*.log.
+    """
+    import sqlite3
+    db_path = config.database_path
+    if not db_path.exists():
+        click.echo(f"(no database yet at {db_path})")
+        return
+    conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+    try:
+        cur = conn.cursor()
+        try:
+            rows = cur.execute(
+                """
+                SELECT strftime('%Y-W%W', ts) AS wk,
+                       SUM(tool = 'memory_recall'),
+                       SUM(tool = 'memory_recall' AND ok = 1),
+                       SUM(tool = 'memory_remember'),
+                       SUM(tool NOT IN ('memory_recall', 'memory_remember')),
+                       GROUP_CONCAT(DISTINCT COALESCE(client, '?'))
+                FROM tool_calls
+                WHERE ts >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)
+                GROUP BY wk ORDER BY wk
+                """,
+                (f"-{int(weeks) * 7} days",),
+            ).fetchall()
+            click.echo("MCP tool calls per week")
+            click.echo(f"  {'week':9s} {'recall':>6s} {'ok':>4s} {'remember':>8s} {'other':>5s}  clients")
+            for wk, rc, ok, rem, other, clients in rows:
+                click.echo(f"  {wk:9s} {rc:6d} {ok:4d} {rem:8d} {other:5d}  {clients}")
+            if not rows:
+                click.echo("  (none recorded)")
+        except sqlite3.OperationalError as exc:
+            click.echo(f"MCP tool calls: (tool_calls missing: {exc})")
+
+        try:
+            rows = cur.execute(
+                """
+                SELECT substr(ts, 1, 10) AS d, COUNT(*), SUM(input_tokens),
+                       SUM(output_tokens), GROUP_CONCAT(DISTINCT model)
+                FROM llm_usage
+                WHERE ts >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)
+                GROUP BY d ORDER BY d
+                """,
+                (f"-{int(days)} days",),
+            ).fetchall()
+            click.echo("\nLLM tokens per day")
+            click.echo(f"  {'date':10s} {'calls':>6s} {'input':>10s} {'output':>9s}  models")
+            for d, calls, tin, tout, models in rows:
+                click.echo(f"  {d:10s} {calls:6d} {tin:10d} {tout:9d}  {models}")
+            if not rows:
+                click.echo("  (none recorded)")
+        except sqlite3.OperationalError as exc:
+            click.echo(f"\nLLM tokens: (llm_usage missing: {exc})")
+
+        try:
+            rows = cur.execute(
+                "SELECT CASE WHEN reason = 'marker' THEN 'marker' ELSE reason END, COUNT(*)"
+                " FROM excluded_sessions GROUP BY 1 ORDER BY 2 DESC"
+            ).fetchall()
+            click.echo("\nExcluded sessions")
+            for reason, n in rows:
+                click.echo(f"  {reason:30s} {n}")
+            if not rows:
+                click.echo("  (none)")
+        except sqlite3.OperationalError as exc:
+            click.echo(f"\nExcluded sessions: (missing: {exc})")
+    finally:
+        conn.close()
+
+
 @main.command("import-cowork")
 @click.option("--root", "root_path", type=click.Path(exists=True, path_type=Path),
               default=None,
@@ -395,8 +494,110 @@ def import_cowork(config, root_path, include_tools, session_id):
             f"extended={result.sessions_extended} "
             f"unchanged={result.sessions_skipped_unchanged} "
             f"automated={result.sessions_skipped_automated} "
+            f"excluded={result.sessions_skipped_excluded} "
             f"turns_inserted={result.turns_inserted}"
         )
+    finally:
+        service.stop()
+
+
+@main.command("reindex-episodes")
+@click.option("--root", "root_path", type=click.Path(exists=True, path_type=Path),
+              default=None,
+              help="Claude Code projects folder to read app session titles from. "
+                   "Defaults to ~/.claude/projects.")
+@click.pass_obj
+def reindex_episodes(config, root_path):
+    """Backfill app session titles and rebuild the episode keyword index (ADR-0023).
+
+    Safe to re-run: the index is derived from the raw turns. Only the user's
+    own turns and the titles are indexed; excluded sessions are dropped.
+    """
+    import os
+    from ai_memory.episode_index import reindex_episodes as _reindex
+
+    if root_path is None:
+        userprofile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+        candidate = Path(userprofile) / ".claude" / "projects"
+        root_path = candidate if candidate.exists() else None
+
+    service = MemoryService.build(config)
+    service.start()
+    try:
+        result = _reindex(service=service, sessions_root=root_path)
+        click.echo(
+            f"episodes indexed={result.episodes_indexed} "
+            f"excluded={result.episodes_excluded} "
+            f"user_turns={result.user_turns_indexed} "
+            f"titles found={result.titles_found} changed={result.titles_changed}"
+        )
+    finally:
+        service.stop()
+
+
+@main.command("sweep")
+@click.option("--apply", "apply_path", type=click.Path(exists=True, path_type=Path),
+              default=None,
+              help="Apply a report from an earlier run: retire its notes in the --retire "
+                   "verdicts. Without this flag the sweep only judges and writes a report.")
+@click.option("--rejudge", "rejudge_path", type=click.Path(exists=True, path_type=Path),
+              default=None,
+              help="Judge again only the notes an earlier report puts in the --retire "
+                   "verdicts (a second opinion after a rubric change).")
+@click.option("--retire", default="world,transient,narration", show_default=True,
+              help="Comma-separated verdicts to retire with --apply "
+                   "(world, transient, narration, attribution, excluded).")
+@click.option("--limit", type=int, default=0,
+              help="Judge a random sample of this many notes (0 = all).")
+@click.option("--batch-size", type=int, default=25, show_default=True)
+@click.option("--seed", type=int, default=0)
+@click.option("--cheap", is_flag=True,
+              help="Judge with llm.model instead of llm.quality_model.")
+@click.pass_obj
+def sweep(config, apply_path, rejudge_path, retire, limit, batch_size, seed, cheap):
+    """Judge note quality and report; optionally retire judged junk (ADR-0023).
+
+    The default run writes <home>/sweeps/sweep-<time>.jsonl plus a .md digest and
+    changes nothing. --apply <report> retires (valid_to) the notes in the chosen
+    verdicts; the report doubles as the undo record.
+    """
+    from datetime import datetime, timezone
+
+    from ai_memory.core import sweep as _sweep
+    from ai_memory.core.service import UsageRecordingLlm
+    from ai_memory.timestamps import now_iso
+
+    verdicts = {v.strip() for v in retire.split(",") if v.strip()}
+    service = MemoryService.build(config)
+    service.start()
+    try:
+        if apply_path is not None:
+            retired = _sweep.apply_sweep(
+                store=service.store, report_path=apply_path, retire=verdicts, when=now_iso()
+            )
+            click.echo(f"retired {retired} notes ({', '.join(sorted(verdicts))}) from {apply_path}")
+            return
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        out_path = config.home / "sweeps" / f"sweep-{stamp}.jsonl"
+        # A one-off whose verdicts retire notes: use the quality model if set.
+        judge = service.llm if cheap else (service.quality_llm or service.llm)
+        click.echo(f"judging with {judge.model_id}")
+        report = _sweep.judge_notes(
+            store=service.store,
+            llm=UsageRecordingLlm(judge, service.store, "sweep"),
+            out_path=out_path,
+            batch_size=batch_size,
+            limit=limit,
+            seed=seed,
+            user_name=next((p.value for p in service.list_profile() if p.key == "name"), ""),
+            own_projects=config.profile.own_projects,
+            only_ids=_sweep.report_ids(rejudge_path, verdicts) if rejudge_path else None,
+        )
+        _sweep.write_summary(report, out_path.with_suffix(".md"), seed=seed)
+        counts = " ".join(f"{k}={v}" for k, v in report.counts.most_common())
+        click.echo(f"judged={report.judged} calls={report.llm_calls} "
+                   f"tokens={report.input_tokens}+{report.output_tokens} {counts}")
+        click.echo(f"report: {out_path}")
     finally:
         service.stop()
 

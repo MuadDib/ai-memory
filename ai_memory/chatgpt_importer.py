@@ -102,6 +102,10 @@ def import_chatgpt_zip(
 
         # Unchanged: current_node hasn't moved since last import.
         if existing_state is not None and existing_state.last_turn_id == current_node:
+            # Still pick up the title (ADR-0023), so re-running an export
+            # backfills titles without re-dreaming anything.
+            if convo.get("title"):
+                service.store.set_episode_session_title(convo_id, convo["title"][:200])
             skipped += 1
             continue
 
@@ -179,6 +183,7 @@ def _import_one_conversation(
     started_at = turns[0]["ts"]
     ended_at = turns[-1]["ts"]
     title = (convo.get("title") or convo_id)[:200]
+    session_title = (convo.get("title") or "").strip()[:200]  # ADR-0023
 
     # Upsert episode — create on first import, update ended_at on extension.
     existing_episode = service.store.get_episode(convo_id)
@@ -192,12 +197,15 @@ def _import_one_conversation(
             ended_at=ended_at,
             raw_file="",
             embedding_model="",
+            session_title=session_title,
         )
         service.store.insert_episode(episode, embedding=None)
     else:
         existing_episode.ended_at = ended_at
         existing_episode.consolidated_at = None  # re-dream on extension
         service.store.update_episode(existing_episode, embedding=None)
+        if session_title:
+            service.store.set_episode_session_title(convo_id, session_title)
 
     # Write turns to raw store and insert Turn rows.
     # Turn ids are stable ChatGPT UUIDs so re-importing is idempotent as long
@@ -220,6 +228,8 @@ def _import_one_conversation(
                     ts=turn["ts"],
                 )
             )
+            if turn["role"] == "user":
+                service.store.index_turn_text(turn["id"], turn["text"])
             turns_written += 1
 
     # Update import state cursor.

@@ -487,6 +487,7 @@ def dream(
     config: DreamConfig,
     request: DreamRequest,
     now: str | None = None,
+    profile_keys: tuple = (),
 ) -> DreamReport:
     """Run a single dream pass. Inserts a DreamLog row and returns a report.
 
@@ -538,6 +539,8 @@ def dream(
     # steer the LLM toward reusing known entity slugs.
     entity_vocab: list[str] = store.list_entity_vocab()
     extract_system = _build_extract_system(entity_vocab)
+    # ADR-0022: sessions excluded by project or opt-out marker.
+    excluded_sessions = store.list_excluded_session_ids()
 
     candidate_facts: List[_CandidateFact] = []
     episodes_consolidated = 0
@@ -561,6 +564,17 @@ def dream(
                 ep.consolidated_at = now
                 store.update_episode(ep)
                 journal.append(f"  Episode {ep.id}: scheduled-task run — skipped extraction.")
+                continue
+
+            # ADR-0022: imported before its project was excluded, or opted out
+            # since. Close it out unread: nothing is sent to the LLM. Turns and
+            # any notes from earlier passes are kept.
+            if ep.id in excluded_sessions:
+                ep.consolidated_at = now
+                store.update_episode(ep)
+                journal.append(
+                    f"  Episode {ep.id}: excluded ({excluded_sessions[ep.id]}) — skipped extraction."
+                )
                 continue
 
             # ADR-0019: an episode that was dreamed before and then grew only
@@ -804,6 +818,7 @@ def dream(
             now=now,
             journal=journal,
             quality_llm=quality_llm,
+            profile_keys=profile_keys,
         )
     tokens_used += phase5_tokens
 
@@ -1217,8 +1232,13 @@ def _phase5_promote(
     now: str,
     journal: List[str],
     quality_llm: "Llm | None" = None,
+    profile_keys: tuple = (),
 ) -> Tuple[int, int]:
     """Find recurring fact clusters and promote them to the profile.
+
+    `profile_keys` (ADR-0022): when non-empty, the only keys that may be
+    written. The prompt lists them and any other key the model returns is
+    treated as a decline.
 
     Returns (promotions_count, llm_tokens_used).
     """
@@ -1258,7 +1278,8 @@ def _phase5_promote(
     # already declined by this prompt + model within the TTL.
     promo_llm = quality_llm or llm
     ttl_days = config.promotion_verdict_ttl_days
-    verdict_version = _promotion_verdict_version(promo_llm.model_id)
+    promo_system = _promotion_system(profile_keys)
+    verdict_version = _promotion_verdict_version(promo_llm.model_id, promo_system)
     keyed = [(c, _promotion_cluster_key(c, verdict_version)) for c in eligible]
     to_judge = keyed
     if ttl_days > 0 and keyed:
@@ -1282,7 +1303,7 @@ def _phase5_promote(
         verdict_warnings: List[str] = []
         promotion, promo_tokens = _llm_call_with_retry(
             llm=promo_llm,
-            system=PROMOTION_SYSTEM,
+            system=promo_system,
             user_msg=json.dumps(cluster_payload, ensure_ascii=False),
             parse_fn=_parse_promotion,
             max_tokens=300,
@@ -1293,6 +1314,13 @@ def _phase5_promote(
 
         key = (promotion.key or "").strip()
         value = (promotion.value or "").strip()
+
+        if key and value and profile_keys and _sanitise_profile_key(key) not in profile_keys:
+            journal.append(
+                f"Phase 5: declined profile.{_sanitise_profile_key(key)} = {value!r} "
+                f"— key not in the profile allowlist."
+            )
+            key = ""
 
         if not key or not value:
             # LLM declined promotion. Cache it, unless the "decline" is really
@@ -1320,13 +1348,27 @@ def _phase5_promote(
     return promoted, tokens
 
 
-def _promotion_verdict_version(model_id: str) -> str:
+def _promotion_system(profile_keys: tuple = ()) -> str:
+    """PROMOTION_SYSTEM, plus the key allowlist when there is one (ADR-0022)."""
+    if not profile_keys:
+        return PROMOTION_SYSTEM
+    return (
+        PROMOTION_SYSTEM
+        + "\n\nALLOWED KEYS: the profile may only hold these keys: "
+        + ", ".join(profile_keys)
+        + ". Use one of them exactly. If the cluster is not about one of these, "
+        "decline, however durable the fact is."
+    )
+
+
+def _promotion_verdict_version(model_id: str, system: str = PROMOTION_SYSTEM) -> str:
     """Fingerprint of what produced a verdict: the prompt text and the model.
 
-    Editing PROMOTION_SYSTEM or switching the promotion model changes every
-    cluster key, so the whole cache is effectively invalidated.
+    Editing PROMOTION_SYSTEM, changing the key allowlist or switching the
+    promotion model changes every cluster key, so the whole cache is
+    effectively invalidated.
     """
-    return hashlib.sha256(f"{model_id}\n{PROMOTION_SYSTEM}".encode()).hexdigest()[:16]
+    return hashlib.sha256(f"{model_id}\n{system}".encode()).hexdigest()[:16]
 
 
 def _promotion_cluster_key(cluster: List[Note], verdict_version: str) -> str:
